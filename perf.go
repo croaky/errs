@@ -470,7 +470,7 @@ func (s *perfSender) post(body []byte, key string, unsent int64, oldest time.Tim
 		wait = retryDelays[min(i, len(retryDelays)-1)]
 		req, err := http.NewRequest(http.MethodPost, s.endpoint, bytes.NewReader(body))
 		if err != nil {
-			logger.Printf("errs perf: build request: %v", err)
+			logger.Printf("errs perf: build request: %s", sanitizeLogText(err.Error(), maxLogErrorBytes))
 			return 0
 		}
 		req.Header.Set("Content-Type", "application/json")

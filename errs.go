@@ -15,6 +15,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 )
 
 const (
@@ -27,6 +28,9 @@ const (
 	// It equals the largest step of defaultRetryDelays. A server that
 	// needs a longer pause gets one from the circuit breaker.
 	maxRetryAfter = 10 * time.Second
+	// maxLogErrorBytes caps peer-influenced transport error text written
+	// to stderr diagnostics.
+	maxLogErrorBytes = 256
 )
 
 // logger writes the client's own diagnostics to stderr.
@@ -373,7 +377,7 @@ func (c *client) deliver(name string, build func() (*http.Request, error)) bool 
 	for i, delay := range delays {
 		req, err := build()
 		if err != nil {
-			logger.Printf("%s: build request: %v", name, err)
+			logger.Printf("%s: build request: %s", name, sanitizeLogText(err.Error(), maxLogErrorBytes))
 			return false
 		}
 
@@ -438,11 +442,63 @@ func (c *client) deliver(name string, build func() (*http.Request, error)) bool 
 	if lastStatus != 0 {
 		logger.Printf("%s: send: HTTP %d (exhausted)", name, lastStatus)
 	} else if lastErr != nil {
-		logger.Printf("%s: send (exhausted): %v", name, lastErr)
+		logger.Printf("%s: send (exhausted): %s", name, sanitizeLogText(lastErr.Error(), maxLogErrorBytes))
 	} else {
 		logger.Printf("%s: send: exhausted retries", name)
 	}
 	return false
+}
+
+// sanitizeLogText returns a single-line, printable ASCII copy of s
+// capped at maxBytes bytes. It escapes control and non-ASCII bytes so
+// peer-controlled error text cannot inject log lines or terminal
+// sequences.
+func sanitizeLogText(s string, maxBytes int) string {
+	var b strings.Builder
+	b.Grow(min(len(s), maxBytes))
+	for i := 0; i < len(s); {
+		if c := s[i]; c >= 0x20 && c <= 0x7e {
+			if b.Len()+1 > maxBytes {
+				break
+			}
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		var esc string
+		if c := s[i]; c < utf8.RuneSelf {
+			esc = escapeControlByte(c)
+			i++
+		} else {
+			r, size := utf8.DecodeRuneInString(s[i:])
+			if r == utf8.RuneError && size == 1 {
+				esc = escapeControlByte(c)
+			} else {
+				q := strconv.QuoteRuneToASCII(r)
+				esc = q[1 : len(q)-1]
+			}
+			i += size
+		}
+		if b.Len()+len(esc) > maxBytes {
+			break
+		}
+		b.WriteString(esc)
+	}
+	return b.String()
+}
+
+func escapeControlByte(c byte) string {
+	switch c {
+	case '\n':
+		return `\n`
+	case '\r':
+		return `\r`
+	case '\t':
+		return `\t`
+	default:
+		const hexDigits = "0123456789abcdef"
+		return string([]byte{'\\', 'x', hexDigits[c>>4], hexDigits[c&0x0f]})
+	}
 }
 
 // parseRetryAfter reads a Retry-After header in seconds, up to
