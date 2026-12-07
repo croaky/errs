@@ -60,7 +60,7 @@ func PanicError(rec any) error {
 // callers captures program counters for the caller stack.
 // skip specifies the count of stack frames to omit.
 func callers(skip int) []uintptr {
-	pcs := make([]uintptr, 64)
+	pcs := make([]uintptr, maxStackFrames)
 	n := runtime.Callers(skip+1, pcs)
 	return pcs[:n]
 }

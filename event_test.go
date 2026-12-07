@@ -4,6 +4,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"hash/maphash"
 	"strings"
 	"testing"
 	"time"
@@ -292,4 +293,65 @@ func TestCaptureExceptionRecoversHostErrorPanics(t *testing.T) {
 			is.Eq(val["value"], tc.wantValue)
 		})
 	}
+}
+
+type hostStackErr struct {
+	msg string
+	pcs []uintptr
+}
+
+func (e hostStackErr) Error() string         { return e.msg }
+func (e hostStackErr) StackTrace() []uintptr { return e.pcs }
+
+//go:noinline
+func innerHostFramePC() uintptr { return callers(1)[0] }
+
+//go:noinline
+func outerHostFramePC() uintptr { return callers(1)[0] }
+
+// TestResolveFramesCapsHostStackTrace verifies that resolveFrames caps
+// host-supplied StackTrace slices at maxStackFrames, keeps the innermost
+// frames, keeps the encoded event under 200 KiB and journalBodyMax, and
+// preserves the sampling key.
+func TestResolveFramesCapsHostStackTrace(t *testing.T) {
+	is := is.New(t)
+	inner := innerHostFramePC()
+	outer := outerHostFramePC()
+
+	const deepCount = 5000
+	deepPCs := make([]uintptr, deepCount)
+	deepPCs[0] = inner
+	for i := 1; i < deepCount; i++ {
+		deepPCs[i] = outer
+	}
+
+	c := &client{inAppPrefix: "github.com/croaky/errs"}
+	deepEvent := c.newEvent("error", nil)
+	deepEvent.Exception = exceptionFromError(hostStackErr{msg: "deep failure", pcs: deepPCs}, nil, "", c.inAppPrefix)
+	frames := deepEvent.Exception.Values[0].Stacktrace.Frames
+	is.True(len(frames) > 0 && len(frames) <= maxStackFrames)
+	is.True(strings.HasSuffix(frames[len(frames)-1].Function, ".innerHostFramePC"))
+
+	body, err := json.Marshal(deepEvent, wireJSON)
+	is.NoErr(err)
+	is.True(len(body) < 200<<10)
+	is.True(len(body) < journalBodyMax)
+
+	shortEvent := c.newEvent("error", nil)
+	shortEvent.Exception = exceptionFromError(hostStackErr{msg: "deep failure", pcs: deepPCs[:3]}, nil, "", c.inAppPrefix)
+	seed := maphash.MakeSeed()
+	is.Eq(fingerprintKey(seed, deepEvent), fingerprintKey(seed, shortEvent))
+
+	// An ordinary wrapped error keeps its full stack and sampling key.
+	ordA := c.newEvent("error", nil)
+	ordA.Exception = exceptionFromError(deepErr(8), nil, "", c.inAppPrefix)
+	ordB := c.newEvent("error", nil)
+	ordB.Exception = exceptionFromError(deepErr(8), nil, "", c.inAppPrefix)
+	is.True(len(ordA.Exception.Values[0].Stacktrace.Frames) > 0)
+	is.Eq(fingerprintKey(seed, ordA), fingerprintKey(seed, ordB))
+
+	// A long slice of zero PCs resolves to no frames without scanning past
+	// maxStackFrames.
+	zeros := make([]uintptr, deepCount)
+	is.Eq(len(resolveFrames(zeros, "", c.inAppPrefix)), 0)
 }

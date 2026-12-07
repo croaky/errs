@@ -44,6 +44,7 @@ const (
 	maxExtraBytes       = 2 << 10
 	maxFingerprintBytes = 256
 	maxLevelBytes       = 16
+	maxStackFrames      = 64
 )
 
 type sdkInfo struct {
@@ -261,33 +262,31 @@ func isWrapperType(t reflect.Type) bool {
 }
 
 // resolveFrames converts program counters into a slice of stack frames.
+// It resolves at most maxStackFrames innermost program counters and
+// keeps at most maxStackFrames frames, whatever the stack's source.
 func resolveFrames(pcs []uintptr, root, inAppPrefix string) []frame {
 	if len(pcs) == 0 {
 		return nil
+	}
+	if len(pcs) > maxStackFrames {
+		pcs = pcs[:maxStackFrames]
 	}
 	out := make([]frame, 0, len(pcs))
 	cf := runtime.CallersFrames(pcs)
 	for {
 		f, more := cf.Next()
-		if f.Function == "" {
-			if !more {
+		if f.Function != "" && !strings.HasPrefix(f.Function, "runtime.") {
+			out = append(out, frame{
+				AbsPath:  f.File,
+				Filename: relativeTo(f.File, root),
+				Function: f.Function,
+				Lineno:   f.Line,
+				InApp:    inApp(f.Function, inAppPrefix),
+			})
+			if len(out) == maxStackFrames {
 				break
 			}
-			continue
 		}
-		if strings.HasPrefix(f.Function, "runtime.") {
-			if !more {
-				break
-			}
-			continue
-		}
-		out = append(out, frame{
-			AbsPath:  f.File,
-			Filename: relativeTo(f.File, root),
-			Function: f.Function,
-			Lineno:   f.Line,
-			InApp:    inApp(f.Function, inAppPrefix),
-		})
 		if !more {
 			break
 		}
