@@ -171,7 +171,7 @@ type client struct {
 	openUntil time.Time
 
 	// perf sends request records. It starts on the first
-	// RecordRequest. See perf.go.
+	// RecordRequest or RecordPool. See perf.go.
 	perfOnce sync.Once
 	perf     atomic.Pointer[perfSender]
 }
@@ -338,6 +338,8 @@ func (c *client) flush(timeout time.Duration) {
 	c.mu.Lock()
 	close(c.queue)
 	c.mu.Unlock()
+	// Wait for the first call to finish starting the sender, or prevent it.
+	c.perfOnce.Do(func() {})
 	perf := c.perf.Load()
 	if perf != nil {
 		perf.close()
@@ -353,6 +355,9 @@ func (c *client) flush(timeout time.Duration) {
 	select {
 	case <-done:
 	case <-time.After(timeout):
+	}
+	if perf != nil {
+		perf.finish()
 	}
 }
 

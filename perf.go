@@ -2,6 +2,7 @@ package errs
 
 import (
 	"bytes"
+	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"fmt"
@@ -41,6 +42,8 @@ type Request struct {
 	// queries, only pool waits, or both at once. The rest is time in
 	// which neither ran. nil sends no split, and sockeye shows none.
 	Elapsed *DBElapsed
+	// DBStats holds query and acquisition measurements for this request.
+	DBStats *DBMetrics
 	// Time is when the request happened. Zero means now. RecordRequest
 	// drops a record whose Time is older than 55 minutes or whose year
 	// is outside 0..9999 so one record does not fail its batch.
@@ -63,6 +66,14 @@ type Request struct {
 	// its batch. Do not put a token, a password, a cookie, or a mail
 	// body in it.
 	Extra map[string]any
+}
+
+type perfDBMetrics struct {
+	Queries        int     `json:"queries"`
+	Acquires       int     `json:"acquires"`
+	PeakQueries    int     `json:"peak_queries"`
+	PeakWaits      int     `json:"peak_waits"`
+	LongestQueryMs float64 `json:"longest_query_ms"`
 }
 
 const (
@@ -127,6 +138,7 @@ type perfRecord struct {
 	DurationMs  float64        `json:"duration_ms"`
 	DBMs        *float64       `json:"db_ms,omitempty"`
 	AcquireMs   *float64       `json:"acquire_ms,omitempty"`
+	DBStats     *perfDBMetrics `json:"db_stats,omitempty"`
 	QueryOnlyMs *float64       `json:"query_only_ms,omitempty"`
 	WaitOnlyMs  *float64       `json:"wait_only_ms,omitempty"`
 	QueryWaitMs *float64       `json:"query_wait_ms,omitempty"`
@@ -240,16 +252,22 @@ type perfSender struct {
 	c        *client
 	endpoint string
 
-	mu     sync.Mutex
-	closed bool
-	queue  chan perfRecord
-	done   chan struct{}
+	mu         sync.Mutex
+	closed     bool
+	queue      chan perfRecord
+	done       chan struct{}
+	ctx        context.Context
+	cancel     context.CancelFunc
+	pools      []timedPool
+	pending    int64 // queued, in the batch or waiting for a reply
+	lastSend   time.Duration
+	lastReport time.Time
 
 	// dropped counts every record this process dropped. unsent counts
 	// those dropped since sockeye last accepted a batch, which the next
 	// batch reports in its Dropped-Records header.
 	dropped atomic.Int64
-	unsent  atomic.Int64
+	unsent  perfDrops
 
 	breakerMu sync.Mutex
 	failures  int
@@ -258,8 +276,8 @@ type perfSender struct {
 
 // RecordRequest queues one request for sockeye's perf page. It never
 // blocks: a full queue drops the request and counts it. It does
-// nothing for a journal-only client or when Init got no DSN. The sender starts on the first call,
-// so a process that records no requests posts nothing.
+// nothing for a journal-only client or when Init got no DSN. The first
+// RecordRequest or RecordPool starts the sender.
 func RecordRequest(r Request) {
 	c := active.Load()
 	if c == nil || c.journal != nil {
@@ -271,8 +289,7 @@ func RecordRequest(r Request) {
 }
 
 // DroppedRequests returns how many request records this process
-// dropped: a full queue, an open breaker, or a batch that failed
-// after its tries.
+// dropped or could not confirm, including records pending at the Flush deadline.
 func DroppedRequests() int64 {
 	c := active.Load()
 	if c == nil {
@@ -291,7 +308,10 @@ func (c *client) perfSender() *perfSender {
 		if c.closed.Load() {
 			return
 		}
+		ctx, cancel := context.WithCancel(context.Background())
 		s := &perfSender{
+			ctx:      ctx,
+			cancel:   cancel,
 			c:        c,
 			endpoint: c.dsn.perfEndpoint,
 			queue:    make(chan perfRecord, perfQueue),
@@ -323,10 +343,10 @@ func (s *perfSender) add(r Request) {
 	at = at.UTC()
 	if !validPerfTime(at, now) {
 		s.mu.Lock()
-		closed := s.closed
-		s.mu.Unlock()
-		if !closed {
-			s.drop(1)
+		defer s.mu.Unlock()
+		if !s.closed {
+			s.unsent.InvalidTime++
+			s.dropped.Add(1)
 		}
 		return
 	}
@@ -344,6 +364,9 @@ func (s *perfSender) add(r Request) {
 		db, acquire := ms(r.DB), ms(r.Acquire)
 		rec.DBMs, rec.AcquireMs = &db, &acquire
 	}
+	if m := r.DBStats; m != nil {
+		rec.DBStats = &perfDBMetrics{m.Queries, m.Acquires, m.PeakQueries, m.PeakWaits, ms(m.LongestQuery)}
+	}
 	if e := r.Elapsed; e != nil {
 		q, w, b := ms(e.QueryOnly), ms(e.WaitOnly), ms(e.QueryAndWait)
 		rec.QueryOnlyMs, rec.WaitOnlyMs, rec.QueryWaitMs = &q, &w, &b
@@ -355,17 +378,14 @@ func (s *perfSender) add(r Request) {
 	}
 	select {
 	case s.queue <- rec:
+		s.pending++
 	default:
-		s.drop(1)
+		s.unsent.QueueFull++
+		s.dropped.Add(1)
 	}
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
-
-func (s *perfSender) drop(n int64) {
-	s.dropped.Add(n)
-	s.unsent.Add(n)
-}
 
 // close stops the sender. run sends what is queued, and closes done.
 func (s *perfSender) close() {
@@ -386,9 +406,17 @@ func (s *perfSender) run() {
 	batch := make([]perfRecord, 0, perfBatchMax)
 	for {
 		select {
+		case <-s.ctx.Done():
+			// Flush already closed the queue and counted these records.
+			for range s.queue {
+			}
+			return
 		case r, ok := <-s.queue:
 			if !ok {
-				if len(batch) > 0 {
+				s.mu.Lock()
+				report := len(s.pools) > 0 || s.unsent.total() > 0
+				s.mu.Unlock()
+				if len(batch) > 0 || report {
 					s.send(batch)
 				}
 				return
@@ -420,55 +448,82 @@ func (s *perfSender) sendBatch(batch []perfRecord) []perfRecord {
 // batch, and the next batch reports its records with the drops before
 // it.
 func (s *perfSender) send(batch []perfRecord) {
+	n := int64(len(batch))
 	if !s.allow() {
-		s.drop(int64(len(batch)))
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		if s.ctx.Err() == nil {
+			s.pending -= n
+			s.unsent.Breaker += n
+			s.dropped.Add(n)
+		}
 		return
 	}
-	unsent := s.unsent.Swap(0)
-	body, err := json.Marshal(batch, wireJSON)
-	if err != nil {
-		s.unsent.Add(unsent)
-		s.drop(int64(len(batch)))
-		return
-	}
-	oldest := s.c.now()
+	now := s.c.now()
+	oldest := now
 	for _, r := range batch {
 		if r.Time.Before(oldest) {
 			oldest = r.Time
 		}
 	}
-	status := s.post(body, newEventID(), unsent, oldest)
-	switch {
-	case status/100 == 2:
-		s.record(true)
-	case status == 409:
-		s.record(true)
-		s.unsent.Add(unsent)
-	default:
-		s.record(false)
-		s.unsent.Add(unsent)
-		s.drop(int64(len(batch)))
+	var d perfDiagnostics
+	var header string
+	status := 0
+	if body, err := json.Marshal(batch, wireJSON); err == nil {
+		d = s.diagnostics(now, oldest)
+		if d.Drops.total() > 0 || len(d.Pools) > 0 || !s.lastReport.Equal(now.Truncate(time.Minute)) {
+			header = d.header()
+		}
+		start := time.Now()
+		status = s.post(body, newEventID(), d.Drops.total(), oldest, header)
+		s.lastSend = time.Since(start)
 	}
+	s.mu.Lock()
+	if s.ctx.Err() != nil {
+		s.mu.Unlock()
+		return
+	}
+	s.pending -= n
+	ok := status/100 == 2 || status == 409
+	if status/100 == 2 {
+		// Keep drops that occurred while the sender waited for a reply.
+		s.unsent.QueueFull -= d.Drops.QueueFull
+		s.unsent.InvalidTime -= d.Drops.InvalidTime
+		s.unsent.Breaker -= d.Drops.Breaker
+		s.unsent.Delivery -= d.Drops.Delivery
+		if header != "" {
+			s.lastReport = now.Truncate(time.Minute)
+		}
+	} else if !ok {
+		s.unsent.Delivery += n
+		s.dropped.Add(n)
+	}
+	s.mu.Unlock()
+	s.record(ok)
 }
 
 // post sends body up to perfTries times and returns the last status,
 // or 0 when no try got an answer. It retries a transport error and a
 // transient status, after Retry-After when the server sends one, and
 // stops when the oldest record nears the age sockeye refuses.
-func (s *perfSender) post(body []byte, key string, unsent int64, oldest time.Time) int {
+func (s *perfSender) post(body []byte, key string, unsent int64, oldest time.Time, header string) int {
 	status := 0
 	var wait time.Duration
 	for i := range perfTries {
 		if i > 0 {
+			if wait > 0 {
+				select {
+				case <-s.ctx.Done():
+					return 0
+				case <-time.After(wait):
+				}
+			}
 			if s.c.now().Sub(oldest) > perfMaxAge {
 				break
 			}
-			if wait > 0 {
-				time.Sleep(wait)
-			}
 		}
 		wait = retryDelays[min(i, len(retryDelays)-1)]
-		req, err := http.NewRequest(http.MethodPost, s.endpoint, bytes.NewReader(body))
+		req, err := http.NewRequestWithContext(s.ctx, http.MethodPost, s.endpoint, bytes.NewReader(body))
 		if err != nil {
 			logger.Printf("errs perf: build request: %s", sanitizeLogText(err.Error(), maxLogErrorBytes))
 			return 0
@@ -477,6 +532,9 @@ func (s *perfSender) post(body []byte, key string, unsent int64, oldest time.Tim
 		req.Header.Set("User-Agent", userAgent)
 		req.Header.Set("Authorization", "Bearer "+s.c.dsn.key)
 		req.Header.Set("Idempotency-Key", key)
+		if header != "" {
+			req.Header.Set("Perf-Diagnostics", header)
+		}
 		if unsent > 0 {
 			req.Header.Set("Dropped-Records", strconv.FormatInt(unsent, 10))
 		}
@@ -487,6 +545,9 @@ func (s *perfSender) post(body []byte, key string, unsent int64, oldest time.Tim
 		}
 		resp, err := s.c.httpClient.Do(req)
 		if err != nil {
+			if s.ctx.Err() != nil {
+				return 0
+			}
 			status = 0
 			continue
 		}

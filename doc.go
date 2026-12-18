@@ -11,7 +11,9 @@
 // RecordRequest sends served requests to sockeye's perf page through a
 // sender of its own, with its own bounded queue and circuit breaker. It
 // posts to /perf/<repo>/<service> on the DSN's host. A journal-only client
-// sends no request metrics. A request can
-// carry a user id for usage counts and extra properties for a request
-// the service chose to inspect.
+// sends no request metrics. A request can carry a user id and extra
+// properties. WithDBStats measures concurrent queries and pool waits
+// in one request. RecordPool adds pool samples to sender diagnostics.
+// The sender reports drops separately from request records. A missing
+// reply does not prove that the server lost a record.
 package errs

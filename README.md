@@ -149,6 +149,33 @@ their sum is at most `Duration`, and sockeye shows them with the time
 in which neither ran as four shares of the request. A nil `Elapsed`
 sends no split.
 
+To measure concurrent work, call `ctx, stats := errs.WithDBStats(ctx)`
+at the start of each request. Pass `ctx` to all database calls.
+In the driver callbacks, use `errs.DBStatsFrom(ctx)` to get `stats`.
+`stats.StartAcquire()` and `stats.StartQuery()` each return a function.
+Call that function when the operation ends, including on cancellation.
+For a query with rows, include the time until the driver closes the
+rows. Measure each wait once, even if one pool calls another.
+
+Call `stats.Incomplete()` if the driver cannot measure an operation.
+Call `stats.Apply(&record)` before `errs.RecordRequest(record)`.
+`Apply` sets `DBTimed`, `DB`, `Acquire`, `Elapsed` and `DBStats`.
+It omits all database measurements if work is incomplete or still
+active. Otherwise, `db_stats` includes query and acquisition counts,
+peak concurrent queries and waits, and the longest query in
+milliseconds. A measured zero differs from a missing value.
+
+Call `errs.RecordPool(sample)` once per minute for each request pool.
+Use a fixed name that matches `[a-z][a-z0-9_-]{0,31}`.
+Do not use a route, a user id, or SQL as a name.
+Set `Busy`, `Idle` and `Max` to current connection counts and the
+limit. Set optional counters to cumulative totals, or nil if unknown.
+`NewConnections` counts successful connections. `Dials` counts all
+attempts. `DialMicros` sums their duration in microseconds.
+The sender copies the latest sample for up to eight names per batch.
+It discards samples at least one minute old. It does not reuse samples
+in later batches. Pool totals cannot measure a single request's wait.
+
 Pass a route with no query string and no ids, so each page is one row.
 `RecordRequest` removes a query string in all cases. It sends a route
 past 256 bytes as `/{long}`, the label sockeye gives such a route.
@@ -206,20 +233,32 @@ The request path protects both ends of the connection too:
   only the bytes it sends, not the request line that `r.Method` and
   `r.URL.Path` come from.
 - A sender of its own posts a batch at 50 records, and every 10 seconds
-  whatever it has. A quiet interval posts an empty batch, so sockeye
-  reads it as quiet and not as missing. The sender starts on the first
-  `RecordRequest`, so a process that records no requests posts
-  nothing.
+  whatever it has. The first `RecordRequest` or `RecordPool` starts
+  the sender. A quiet interval sends an empty batch. A receipt proves
+  contact, not that the server received all records.
 - Each batch has an `Idempotency-Key`, and each retry sends the same
   key and the same bytes, so sockeye counts a batch once. The sender
   tries a batch three times, after `Retry-After` (up to 10 seconds)
   when the server sends one.
 - The sender has a circuit breaker of its own, on the schedule above.
   A broken perf endpoint does not stop errors, and the reverse.
-- The next batch reports the records the client dropped in a
-  `Dropped-Records` header. `DroppedRequests` returns the same count
-  for the process. A 409 is not a drop.
-- `Flush` sends the queued records too, within the same timeout.
+- The sender includes `Perf-Diagnostics` on the first batch each UTC
+  minute and on batches with drops or pool samples. This JSON header
+  has a limit of 4,096 bytes. It includes a random process id, UTC
+  time, pool samples and the queue depth behind the batch. `oldest_ms`
+  measures the age of the oldest record in the batch. `send_ms`
+  measures the previous send, including retries. Both start at zero
+  when no measurement exists. Retries keep the same header.
+- `Dropped-Records` sums the counts since the last acknowledgment.
+  `queue_full`, `invalid_time` and `breaker` count records the sender
+  discarded before delivery. `delivery` counts records that the
+  sender could not confirm. A 409 does not count as a drop.
+  A lost reply can cause the sender to report a batch or its drops
+  again. Do not treat delivery failures as confirmed loss.
+- `Flush` stops the request sender at the deadline. It counts queued
+  records and records without a reply as `shutdown`. It logs any
+  remaining counts locally. `DroppedRequests` returns the total for
+  the client. A crash can lose records and counts.
 
 ## Architecture
 

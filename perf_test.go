@@ -23,6 +23,7 @@ type perfPost struct {
 	path, auth, key, dropped, capture string
 	body                              string
 	records                           []map[string]any
+	diagnostics                       string
 }
 
 // perfServer records each POST and answers with the next status in
@@ -47,7 +48,7 @@ func newPerfServer(t *testing.T, statuses ...int) *perfServer {
 		s.mu.Lock()
 		s.posts = append(s.posts, perfPost{r.URL.Path, r.Header.Get("Authorization"),
 			r.Header.Get("Idempotency-Key"), r.Header.Get("Dropped-Records"),
-			r.Header.Get("Perf-Capture"), string(body), recs})
+			r.Header.Get("Perf-Capture"), string(body), recs, r.Header.Get("Perf-Diagnostics")})
 		status := 202
 		if len(s.statuses) > 0 {
 			status, s.statuses = s.statuses[0], s.statuses[1:]
@@ -267,6 +268,8 @@ func TestRecordRequestRetry(t *testing.T) {
 	is.True(posts[0].key != "")
 	is.Eq(posts[1].key, posts[0].key)
 	is.Eq(posts[1].body, posts[0].body)
+	is.True(posts[0].diagnostics != "")
+	is.Eq(posts[1].diagnostics, posts[0].diagnostics)
 	is.Eq(DroppedRequests(), int64(0))
 }
 
@@ -314,6 +317,9 @@ func TestRecordRequestDrops(t *testing.T) {
 
 	posts := srv.wait(t, 2)
 	is.Eq(posts[1].dropped, "3")
+	d := posts[1].report(t)
+	is.Eq(d.Drops, perfDrops{QueueFull: 3})
+	is.True(d.QueueDepth >= perfQueue-perfBatchMax)
 }
 
 // TestFlushSendsRequests: Flush sends the records still queued, and a
@@ -449,7 +455,7 @@ func TestPerfRecordCopiesShortFields(t *testing.T) {
 // batch buffer holds no record, so a sent record can be freed.
 func TestPerfSendClearsBatch(t *testing.T) {
 	is := is.New(t)
-	s := &perfSender{c: &client{}, openUntil: time.Now().Add(time.Hour)} // drop, do not post
+	s := &perfSender{c: &client{}, ctx: t.Context(), pending: perfBatchMax, openUntil: time.Now().Add(time.Hour)} // drop, do not post
 	batch := make([]perfRecord, 0, perfBatchMax)
 	for range perfBatchMax {
 		batch = append(batch, perfRecord{Route: "/r", Extra: jsontext.Value(`{"q":1}`)})
