@@ -46,7 +46,7 @@ fmt: dprint check
 # govulncheck builds from tools.mod and then reads go.mod, so it scans
 # the versions this module ships. It reads the live vulnerability
 # database, so a new advisory fails this check without a commit.
-weekly_govulncheck: go tool -modfile=tools.mod govulncheck ./...
+weekly_govulncheck: GOTOOLCHAIN=go1.27.5 go tool -modfile=tools.mod govulncheck ./...
 
 # The title a change needs to merge, and the body rules that come
 # with it. sockeye reads this from main at merge.
