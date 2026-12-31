@@ -3,11 +3,12 @@ package errs
 import (
 	"bytes"
 	"context"
+	"encoding"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
 	"errors"
-	"fmt"
 	"net/http"
+	"reflect"
 	"strconv"
 	"strings"
 	"sync"
@@ -83,7 +84,11 @@ const (
 	perfUserMax    = 64
 	perfMethodMax  = 16
 	perfExtraMax   = 2 << 10 // 2 KiB, sockeye's limit
+
+	perfExtraTruncated = `{"truncated":"extra passed the limit of 2048 bytes"}`
 )
+
+var errExtraTooBig = errors.New("extra passed the limit")
 
 // perfExtraKey reports whether k has the form sockeye takes for an
 // Extra key: 1 to 64 bytes of [a-z0-9_]. It is the regexp
@@ -215,11 +220,37 @@ func perfMethod(m string) string {
 	return strings.Clone(m)
 }
 
+// extraLimit holds the encode options that stop one Extra at the
+// limit. The pool reuses them, since new marshalers cost allocations
+// on each request.
+type extraLimit struct {
+	// budget is a lower bound of the bytes that remain under the limit.
+	budget int
+	opts   json.Options
+}
+
+var extraLimits = sync.Pool{New: func() any {
+	l := &extraLimit{}
+	// The hook sees each value before the encoder writes it.
+	hook := json.MarshalToFunc(func(_ *jsontext.Encoder, v any) error {
+		if l.budget -= minEncoded(v); l.budget < 0 {
+			return errExtraTooBig
+		}
+		return errors.ErrUnsupported
+	})
+	l.opts = json.JoinOptions(wireJSON, json.WithMarshalers(json.JoinMarshalers(hook, wireDuration)))
+	return l
+}}
+
 // perfExtra encodes extra as sockeye takes it. An extra that breaks a
 // limit or panics while encoding becomes a note that says which, since
 // sockeye refuses the whole batch for one bad record. Each note has a
 // fixed size and holds no caller text, so a note never breaks the limit
 // itself.
+//
+// It stops the encode at the first value that passes the limit, so a
+// large value costs about the same as a small one. A marshal method of
+// the host runs in full, since it is host code.
 func perfExtra(extra map[string]any) (out jsontext.Value) {
 	if extra == nil {
 		return nil
@@ -234,14 +265,38 @@ func perfExtra(extra map[string]any) (out jsontext.Value) {
 			out = jsontext.Value(`{"invalid":"extra panicked while it encoded"}`)
 		}
 	}()
-	b, err := json.Marshal(extra, wireJSON)
+	l := extraLimits.Get().(*extraLimit)
+	l.budget = perfExtraMax
+	b, err := json.Marshal(extra, l.opts)
+	budget := l.budget
+	extraLimits.Put(l)
 	switch {
+	case budget < 0:
+		return jsontext.Value(perfExtraTruncated)
 	case err != nil:
 		return jsontext.Value(`{"invalid":"extra does not encode as JSON"}`)
 	case len(b) > perfExtraMax:
-		b, _ = json.Marshal(map[string]string{"truncated": fmt.Sprintf("extra was %d bytes; the limit is %d", len(b), perfExtraMax)})
+		return jsontext.Value(perfExtraTruncated)
 	}
 	return b
+}
+
+// minEncoded returns a lower bound of the bytes that v adds to a JSON
+// document. v is a pointer to the value, as a marshal hook gets it. It
+// returns 0 for a type with its own marshal method, since that method
+// can write less than the value holds.
+func minEncoded(v any) int {
+	switch v.(type) {
+	case json.Marshaler, json.MarshalerTo, encoding.TextMarshaler, encoding.TextAppender:
+		return 0
+	}
+	switch e := reflect.ValueOf(v).Elem(); e.Kind() {
+	case reflect.String, reflect.Slice, reflect.Array, reflect.Map:
+		return e.Len()
+	case reflect.Struct:
+		return 1 // so a long chain of structs ends
+	}
+	return 0
 }
 
 // perfSender sends request records to sockeye. It shares the DSN with
@@ -353,6 +408,11 @@ func (s *perfSender) add(r Request) {
 		}
 		return
 	}
+	// Skip the encode of a record that a closed sender discards. The
+	// lock does not cover the encode, which runs host code.
+	if s.isClosed() {
+		return
+	}
 	rec := perfRecord{
 		Route:      perfRoute(r.Route),
 		Pattern:    perfCut(r.Pattern, perfPatternMax),
@@ -389,6 +449,12 @@ func (s *perfSender) add(r Request) {
 }
 
 func ms(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+
+func (s *perfSender) isClosed() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.closed
+}
 
 // close stops the sender. run sends what is queued, and closes done.
 func (s *perfSender) close() {

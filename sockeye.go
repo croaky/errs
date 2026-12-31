@@ -54,10 +54,12 @@ var breakerPauses = []time.Duration{
 // out as integer nanoseconds.
 var wireJSON = json.JoinOptions(
 	jsontext.AllowInvalidUTF8(true),
-	json.WithMarshalers(json.MarshalToFunc(func(enc *jsontext.Encoder, d time.Duration) error {
-		return enc.WriteToken(jsontext.Int(int64(d)))
-	})),
+	json.WithMarshalers(wireDuration),
 )
+
+var wireDuration = json.MarshalToFunc(func(enc *jsontext.Encoder, d time.Duration) error {
+	return enc.WriteToken(jsontext.Int(int64(d)))
+})
 
 func breakerPause(failures int) time.Duration {
 	idx := failures - breakerFailures

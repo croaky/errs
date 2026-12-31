@@ -3,7 +3,6 @@ package errs
 import (
 	"encoding/json/jsontext"
 	"encoding/json/v2"
-	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -222,7 +221,7 @@ func TestRecordRequestDetail(t *testing.T) {
 			t.Errorf("record with no %s sent %s", k, k)
 		}
 	}
-	is.Eq(recs[2]["extra"], map[string]any{"truncated": fmt.Sprintf("extra was %d bytes; the limit is %d", perfExtraMax+8, perfExtraMax)})
+	is.Eq(recs[2]["extra"], map[string]any{"truncated": "extra passed the limit of 2048 bytes"})
 	is.Eq(recs[3]["extra"], map[string]any{"invalid": "extra keys must match [a-z0-9_] and be at most 64 bytes"})
 	is.Eq(len(recs[4]["user"].(string)), perfUserMax)
 	_, hasMethod := recs[4]["method"]
@@ -488,7 +487,7 @@ func TestPerfExtraNoteSize(t *testing.T) {
 	for _, extra := range []map[string]any{
 		{long: 1},
 		{strings.Repeat("\x01", 8<<10): 1},
-		{"q": map[string]any{long: make(chan int)}},
+		{"q": map[string]any{long[:1<<10]: make(chan int)}},
 	} {
 		b := perfExtra(extra)
 		is.True(len(b) <= perfExtraMax)

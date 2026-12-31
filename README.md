@@ -219,7 +219,9 @@ sockeye reads the time as covered for usage rather than as no data.
 `Extra` is for a request the service chose to inspect, such as a
 search's filters or an MCP tool's name and arguments, and sockeye keeps
 a row for each record that has it. Its keys must match `[a-z0-9_]`, and
-its JSON must be at most 2 KiB. `RecordRequest` replaces an `Extra`
+its JSON must be at most 2 KiB. `RecordRequest` stops the encode of an
+`Extra` at that limit. A marshal method of your type runs in full, so
+keep its output small. `RecordRequest` replaces an `Extra`
 that breaks a limit with an `invalid` or `truncated` note, because
 sockeye refuses a whole batch for one bad record. A note holds no key
 and no error text, so it is always under the limit. It cuts a `User`
