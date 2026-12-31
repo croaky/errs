@@ -5,8 +5,8 @@ import (
 	"context"
 	"encoding/json/jsontext"
 	"encoding/json/v2"
+	"errors"
 	"fmt"
-	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -262,6 +262,9 @@ type perfSender struct {
 	pending    int64 // queued, in the batch or waiting for a reply
 	lastSend   time.Duration
 	lastReport time.Time
+	// stalled bounds the goroutines that post leaves on stalled
+	// response bodies. post makes it on the first batch.
+	stalled chan struct{}
 
 	// dropped counts every record this process dropped. unsent counts
 	// those dropped since sockeye last accepted a batch, which the next
@@ -509,6 +512,9 @@ func (s *perfSender) send(batch []perfRecord) {
 func (s *perfSender) post(body []byte, key string, unsent int64, oldest time.Time, header string) int {
 	status := 0
 	var wait time.Duration
+	if s.stalled == nil {
+		s.stalled = make(chan struct{}, maxStalled)
+	}
 	for i := range perfTries {
 		if i > 0 {
 			if wait > 0 {
@@ -543,30 +549,22 @@ func (s *perfSender) post(body []byte, key string, unsent int64, oldest time.Tim
 		if s.c.captureUsage {
 			req.Header.Set("Perf-Capture", "usage")
 		}
-		resp, err := s.c.httpClient.Do(req)
+		r, err := attempt(s.c.httpClient, s.stalled, req)
 		if err != nil {
 			if s.ctx.Err() != nil {
 				return 0
 			}
 			status = 0
+			if errors.Is(err, errStalled) {
+				break
+			}
 			continue
 		}
-		status = resp.StatusCode
-		// Close 1xx responses without reading resp.Body. On 101 Switching
-		// Protocols, net/http hands over the raw connection without
-		// http.Client.Timeout, so reading can block forever.
-		if status < 200 {
-			resp.Body.Close()
-			break
-		}
-		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
+		status = r.status
 		if !isTransient(status) {
 			break
 		}
-		if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > wait {
-			wait = ra
-		}
+		wait = max(wait, r.retryAfter)
 	}
 	if status/100 != 2 && status != 409 {
 		logger.Printf("errs perf: send: HTTP %d after retries", status)

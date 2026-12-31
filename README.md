@@ -111,6 +111,13 @@ The sockeye path protects both ends of the connection:
   option order wins.
 - The capture call copies each string it keeps, so a short substring
   does not keep a larger string in memory.
+- The default client rejects response headers past 64 KiB. It closes
+  an HTTP/2 connection that makes no progress. It does not change
+  `http.DefaultTransport`. A supplied `HTTPClient` sets its own limits.
+- The client waits at most 5 seconds to read and close a response body.
+  A stall is a failed send with no retry. Each sender leaves at most 4
+  goroutines on stalled bodies, and then sends nothing until one
+  returns.
 - The client does not follow HTTP redirects. `Init` copies
   `Options.HTTPClient` and ignores any caller `CheckRedirect`, because a
   redirect can send the DSN key to another host. A `3xx` response counts

@@ -3,6 +3,7 @@ package errs
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"hash/maphash"
 	"io"
@@ -66,6 +67,10 @@ type Options struct {
 	// redirects. A caller's CheckRedirect does not apply, because a redirect
 	// can send the DSN key to another host. Init does not modify the caller's
 	// client value.
+	//
+	// The default client limits response headers to 64 KiB. A supplied
+	// Transport sets its own limit. For each client, errs waits at most 5
+	// seconds to read and close a response body.
 	HTTPClient  *http.Client
 	InAppPrefix string
 	Clock       func() time.Time
@@ -149,6 +154,9 @@ type client struct {
 	clock        func() time.Time
 	httpClient   *http.Client
 	captureUsage bool
+	// stalled bounds the goroutines that error delivery leaves on
+	// stalled response bodies. deliver makes it on the first send.
+	stalled chan struct{}
 
 	mu     sync.Mutex
 	queue  chan *event
@@ -211,7 +219,7 @@ func Init(opts Options) error {
 	if opts.HTTPClient != nil {
 		hc = *opts.HTTPClient
 	} else {
-		hc = http.Client{Timeout: 5 * time.Second}
+		hc = defaultHTTPClient()
 	}
 	hc.CheckRedirect = func(*http.Request, []*http.Request) error {
 		return http.ErrUseLastResponse
@@ -379,6 +387,9 @@ func (c *client) deliver(name string, build func() (*http.Request, error)) bool 
 		lastStatus int
 		lastErr    error
 	)
+	if c.stalled == nil {
+		c.stalled = make(chan struct{}, maxStalled)
+	}
 	for i, delay := range delays {
 		req, err := build()
 		if err != nil {
@@ -386,7 +397,20 @@ func (c *client) deliver(name string, build func() (*http.Request, error)) bool 
 			return false
 		}
 
-		resp, err := c.httpClient.Do(req)
+		r, err := attempt(c.httpClient, c.stalled, req)
+		if errors.Is(err, errStalled) {
+			// A retry would leave one more goroutine on the peer.
+			logger.Printf("%s: send: %v", name, err)
+			return false
+		}
+		if err == nil && r.status < 200 {
+			logger.Printf("%s: send: HTTP %d (non-retriable)", name, r.status)
+			return false
+		}
+		if err == nil {
+			lastStatus = r.status
+			err = r.readErr
+		}
 		if err != nil {
 			lastErr = err
 			if i == len(delays)-1 {
@@ -398,47 +422,19 @@ func (c *client) deliver(name string, build func() (*http.Request, error)) bool 
 			continue
 		}
 
-		// Close 1xx responses without reading resp.Body. On 101 Switching
-		// Protocols, net/http hands over the raw connection without
-		// http.Client.Timeout, so reading can block forever.
-		if resp.StatusCode < 200 {
-			resp.Body.Close()
-			logger.Printf("%s: send: HTTP %d (non-retriable)", name, resp.StatusCode)
-			return false
-		}
-
-		_, readErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 64<<10))
-		resp.Body.Close()
-		lastStatus = resp.StatusCode
-
-		if readErr != nil {
-			lastErr = readErr
+		if isTransient(r.status) {
+			lastErr = fmt.Errorf("HTTP %d", r.status)
 			if i == len(delays)-1 {
 				break
 			}
-			if delay > 0 {
-				time.Sleep(delay)
-			}
-			continue
-		}
-
-		if isTransient(resp.StatusCode) {
-			lastErr = fmt.Errorf("HTTP %d", resp.StatusCode)
-			if i == len(delays)-1 {
-				break
-			}
-			d := delay
-			if ra := parseRetryAfter(resp.Header.Get("Retry-After")); ra > 0 {
-				d = max(delay, ra)
-			}
-			if d > 0 {
+			if d := max(delay, r.retryAfter); d > 0 {
 				time.Sleep(d)
 			}
 			continue
 		}
 
-		if resp.StatusCode/100 != 2 {
-			logger.Printf("%s: send: HTTP %d (non-retriable)", name, resp.StatusCode)
+		if r.status/100 != 2 {
+			logger.Printf("%s: send: HTTP %d (non-retriable)", name, r.status)
 			return false
 		}
 		return true
